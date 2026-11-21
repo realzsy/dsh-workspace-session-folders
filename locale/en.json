@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session workspace folders",
+    "description": "Every new conversation gets its own folder directly inside its workspace — <workspace>/<date>-<session id>/ with process/ and output/ subfolders — and its working directory switches there automatically, so files from different sessions stay isolated. An optional rootName config nests folders one level instead. Shared tools and reusable assets can still live in the workspace root. Existing and resumed conversations are left untouched. Config keys: enabled, rootName, subfolders, readme, promptSection."
+  }
+}

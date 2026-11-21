@@ -1,0 +1,19 @@
+# dsh-workspace-session-folders — one Loader row for the session-folder host plugin.
+#
+# Default layout: each new conversation gets its folder DIRECTLY inside the
+# workspace, e.g.  <workspace>/<YYYY-MM-DD>-<session id>/
+# Override config in this profile's own cordis.patch.yml layer (survives
+# upgrades), for example:
+#
+#   - id: workspace-session-folders
+#     config:
+#       rootName: ''               # '' (default) = directly in the workspace;
+#                                  # a name like 'sessions' nests one level
+#       subfolders: [process, output]
+#       readme: true                # write a README.md stub per session folder
+#       promptSection: true         # add model-facing file-placement guidance
+#       enabled: true
+- insert:
+    - id: workspace-session-folders
+      name: 'dsh-workspace-session-folders'
+      config: {}
