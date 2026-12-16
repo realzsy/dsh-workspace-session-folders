@@ -1,7 +1,7 @@
 {
   "name": "dsh-workspace-session-folders",
-  "version": "1.1.0",
-  "description": "Gives every new DeepSeek Harness conversation its own isolated workspace folder for process files and final deliverables.",
+  "version": "1.2.0",
+  "description": "Gives every new DeepSeek Harness conversation its own isolated workspace folder — named by date and conversation topic — for process files and final deliverables.",
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "workspace", "sessions"],
   "license": "MIT",
   "author": "Sawyer Cheung (https://github.com/realzsy)",

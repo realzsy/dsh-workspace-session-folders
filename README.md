@@ -2,9 +2,9 @@
 
 [![awesome · DSH plugin](https://awesome-dsh-plugin.com/badge.svg)](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)
 
-每个新会话一个独立工作区文件夹 —— DeepSeek Harness (DSH) host 插件。
+每个新会话一个独立工作区文件夹（日期 + 对话主题命名）—— DeepSeek Harness (DSH) host 插件。
 
-One private workspace folder per new conversation — a DeepSeek Harness (DSH) host plugin.
+One private workspace folder per new conversation, named by date and topic — a DeepSeek Harness (DSH) host plugin.
 
 ## 功能 / What it does
 
@@ -23,20 +23,39 @@ conversation receives a working-directory change notice):
 └── output/    最终产物 (final deliverables)
 ```
 
-- 会话 ID 决定文件夹名，确定性生成：clear / compact 之后仍是同一个文件夹。
-- 目录切换通过 `working-directory/change` 事件持久化：恢复（resume）会话时由
-  DSH 自行恢复目录，插件无需参与。
+当会话的主题标题生成后（LLM 自动生成的标题，或你手动为会话改名），文件夹会自动
+重命名为「日期 + 对话主题」形式：
+
+Once the conversation's topic title lands (the LLM-generated title, or your
+own rename of the session), the folder is renamed to match:
+
+```
+<工作区 / workspace>/<YYYY-MM-DD>-<对话主题 topic title>/
+    e.g.  2026-12-03-墨水屏阅读器定制系统/
+```
+
+- 标题通过 DSH 的 `session/title` 事件获得；首个「非 fallback」标题生效——
+  确定性 fallback（首条消息截断）不会触发重命名，真正的主题标题才会。
+- 每个会话最多重命名一次：之后的标题变化不会再移动正在使用的路径。
+- 文件夹内的 `.session-folder.json` 标记文件记录归属会话；它同时让
+  clear/compact 折叠掉目录事件后、以及重命名被中断后，会话能找回自己的
+  真实文件夹，而不是重建一个副本。
+- 会话 ID 决定初始文件夹名，确定性生成；目录切换通过
+  `working-directory/change` 事件持久化。
 - 子代理（subagent）继承父会话的实时工作目录，自动落在同一会话文件夹内。
 - 共用的工具、素材等非会话专属文件仍可放在工作区根目录。
-- 已存在的旧会话与 resume 的会话不会被重新分配文件夹。
+- 已存在的旧会话不会被重新分配或重命名文件夹。
 
-The folder name derives from the session id, so it is deterministic: after
-clear/compact the same session keeps the same folder. The directory switch is
-committed as a durable `working-directory/change` event, so resuming restores
-it without the plugin. Subagents inherit the parent's live working directory
-and therefore land inside the same session folder. Shared, reusable assets can
-still live in the workspace root. Existing and resumed conversations are left
-untouched.
+Titles arrive through DSH's durable `session/title` events; the first
+non-fallback title wins — the deterministic fallback (truncated first
+message) is skipped, the semantic title is not. Each session renames at most
+once, so later title changes never move an in-use path. The
+`.session-folder.json` marker inside each folder records its owning session;
+it also lets a cleared/compacted session (whose working-directory event was
+folded away) or an interrupted rename recover the real folder instead of
+creating a duplicate. Subagents inherit the parent's live working directory
+and land inside the same session folder. Shared, reusable assets can still
+live in the workspace root. Existing conversations are left untouched.
 
 ## 安装 / Install
 
@@ -44,7 +63,7 @@ untouched.
 # 从 GitHub / from GitHub
 dsh plugin --profile <profile> add https://github.com/realzsy/dsh-workspace-session-folders
 
-# 从 npm（发布后）/ from npm (after publish)
+# 从 npm / from npm
 dsh plugin --profile <profile> add dsh-workspace-session-folders
 ```
 
@@ -67,18 +86,29 @@ Override in your profile's `cordis.patch.yml` layer (survives upgrades):
     subfolders: [process, output]  # 子目录 (subfolder names; [] = none)
     readme: true              # 在会话文件夹写 README.md 存根 (write README stub)
     promptSection: true       # 注入文件归放指引到系统提示 (model guidance)
+    titleNaming: true         # 标题到达后把文件夹重命名为「日期-主题」
+                              #  (rename folder to date-topic form)
+    maxTitleLength: 64        # 主题段的码点长度上限 (code-point cap)
 ```
 
 ## 限制 / Limitations
 
-- 仅对「新建的顶层会话」生效；旧会话、resume 的会话不重分配目录。
-- 会话文件夹不会被自动清理；不需要时手动删除即可（下次 clear/compact 会在
-  需要时按原路径重建空目录结构）。
+- 仅对「新建的顶层会话」生效；旧会话（插件 1.1 及更早创建的文件夹没有
+  标记文件）不会被重命名，需要时可手动改名。
+- 没有 LLM 标题且从未改名的会话保持「日期-会话ID」形式。
+- 文件夹被占用（如某个终端仍在该目录内）时重命名会失败并告警，
+  下一个标题事件或下次 resume 会自动恢复。
+- 会话文件夹不会被自动清理；不需要时手动删除即可。
 - 关闭插件后，新会话回到默认工作区根目录；已切换的会话目录保持不变。
 
-Only fresh top-level conversations are assigned. Session folders are never
-cleaned up automatically. Disabling the plugin leaves already-assigned
-directories in place; new conversations return to the workspace root.
+Only fresh top-level conversations are assigned. Folders created by plugin
+1.1 and earlier carry no marker and are never renamed (rename them manually
+if you want). Sessions without an LLM title that were never renamed keep the
+`date-session id` form. A rename blocked by a busy folder (e.g. a shell still
+cd'd inside) warns and retries on the next title event or resume. Session
+folders are never cleaned up automatically. Disabling the plugin leaves
+already-assigned directories in place; new conversations return to the
+workspace root.
 
 ## License
 
