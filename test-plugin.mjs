@@ -70,7 +70,9 @@ async function makeHarness({ projection = ROOT, setImpl, ...config } = {}) {
     },
     systemPrompt: {
       section: def => {
-        calls.push(['section', def.name, def.order, typeof def.text === 'string' && def.text.length > 0])
+        state.sectionDef = def
+        const text = typeof def.text === 'function' ? def.text({}) : def.text
+        calls.push(['section', def.name, def.order, typeof text === 'string' && text.length > 0])
         return () => calls.push(['dispose-section'])
       },
     },
@@ -407,6 +409,100 @@ async function main() {
     await sleep(80)
     check('25.1 pre-assign title: workspace root never renamed', !isDir(path.resolve(ROOT, `${DATE}-还没落位`))
       && h.calls.filter(c => c[0] === 'set').length === before)
+    h.cleanup()
+  }
+
+  // ---- 26. workspaces allowlist: listed workspace assigned, section scoped ----
+  {
+    const h = await makeHarness({ workspaces: [ROOT] })
+    const session = makeSession('allowcase')
+    await fireAgent(h, session, 'fresh')
+    const folder = path.resolve(ROOT, `${DATE}-allowcase`)
+    check('26.1 allowlist match: folder assigned', h.state.perSession.get('allowcase') === folder && isDir(folder))
+    const textFn = h.state.sectionDef?.text
+    check('26.2 allowlist: section text is a per-session function', typeof textFn === 'function')
+    if (typeof textFn === 'function') {
+      check('26.3 allowlist: section shown inside listed workspace', textFn({ session }).includes('private working subfolder'))
+      check('26.4 allowlist: section suppressed outside listed workspaces', textFn({ session: makeSession('outside26', { cwd: path.resolve(ROOT, '..', 'elsewhere26') }) }) === '')
+    }
+    h.cleanup()
+  }
+
+  // ---- 27. workspaces allowlist: unlisted workspace skipped silently ----
+  {
+    const h = await makeHarness({ workspaces: [path.resolve(ROOT, '..', 'listed-only-27')] })
+    const session = makeSession('denycase')
+    await fireAgent(h, session, 'fresh')
+    check('27.1 allowlist miss: no set(), no folder, no warn', !h.calls.some(c => c[0] === 'set')
+      && !isDir(path.resolve(ROOT, `${DATE}-denycase`)) && !h.calls.some(c => c[0] === 'warn'))
+    await fireTitle(h, session, '不应重命名27')
+    await sleep(80)
+    check('27.2 allowlist miss: title event also a no-op', !isDir(path.resolve(ROOT, `${DATE}-不应重命名27`))
+      && !h.calls.some(c => c[0] === 'set'))
+    h.cleanup()
+  }
+
+  // ---- 28. allowlist: workspace nested under a listed path matches ----
+  {
+    const subws = path.resolve(ROOT, 'subws28')
+    mkdirSync(subws, { recursive: true })
+    const h = await makeHarness({ projection: subws, workspaces: [ROOT] })
+    const session = makeSession('nested28', { cwd: subws })
+    await fireAgent(h, session, 'fresh')
+    check('28.1 allowlist nested: folder assigned under the nested workspace', h.state.perSession.get('nested28') === path.resolve(subws, `${DATE}-nested28`))
+    h.cleanup()
+  }
+
+  // ---- 29. allowlist: trailing separator / Windows case-insensitive entry ----
+  if (process.platform === 'win32') {
+    const h = await makeHarness({ workspaces: [ROOT.toUpperCase() + path.sep] })
+    const session = makeSession('allowwin29')
+    await fireAgent(h, session, 'fresh')
+    check('29.1 win32 entry (upper-case + trailing sep): folder assigned', h.state.perSession.get('allowwin29') === path.resolve(ROOT, `${DATE}-allowwin29`))
+    h.cleanup()
+  }
+
+  // ---- 30. allowlist with no usable absolute path: fail closed + warn ----
+  {
+    const h = await makeHarness({ workspaces: ['relative/path', '', 42] })
+    check('30.1 unusable entries: startup warn', h.calls.some(c => c[0] === 'warn' && c[1].includes('no usable absolute path')))
+    const session = makeSession('failclosed30')
+    await fireAgent(h, session, 'fresh')
+    check('30.2 unusable entries: nothing assigned', !h.calls.some(c => c[0] === 'set') && !isDir(path.resolve(ROOT, `${DATE}-failclosed30`)))
+    h.cleanup()
+  }
+
+  // ---- 31. empty workspaces list: unrestricted (previous default) ----
+  {
+    const h = await makeHarness({ workspaces: [] })
+    const session = makeSession('opencase31')
+    await fireAgent(h, session, 'fresh')
+    check('31.1 workspaces:[]: folder assigned, no fail-closed warn', h.state.perSession.get('opencase31') === path.resolve(ROOT, `${DATE}-opencase31`)
+      && !h.calls.some(c => c[0] === 'warn' && c[1].includes('no usable absolute path')))
+    h.cleanup()
+  }
+
+  // ---- 32. single-string workspaces entry ----
+  {
+    const h = await makeHarness({ workspaces: ROOT })
+    const session = makeSession('singlest32')
+    await fireAgent(h, session, 'fresh')
+    check('32.1 workspaces as one string: folder assigned', h.state.perSession.get('singlest32') === path.resolve(ROOT, `${DATE}-singlest32`))
+    h.cleanup()
+  }
+
+  // ---- 33. narrowed allowlist: existing folder never renamed ----
+  {
+    const folder = path.resolve(ROOT, `${DATE}-narrow33`)
+    mkdirSync(path.join(folder, 'process'), { recursive: true })
+    writeFileSync(path.join(folder, '.session-folder.json'), JSON.stringify({ sessionId: 'narrow33', createdAt: 0, dateSegment: DATE }), 'utf8')
+    const h = await makeHarness({ projection: folder, workspaces: [path.resolve(ROOT, '..', 'listed-only-33')] })
+    const session = makeSession('narrow33')
+    await fireAgent(h, session, 'fresh')
+    await fireTitle(h, session, '不应重命名33')
+    await sleep(80)
+    check('33.1 narrowed allowlist: folder untouched, no rename', isDir(folder)
+      && !isDir(path.resolve(ROOT, `${DATE}-不应重命名33`)) && !h.calls.some(c => c[0] === 'set'))
     h.cleanup()
   }
 

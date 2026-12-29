@@ -45,6 +45,9 @@ own rename of the session), the folder is renamed to match:
 - 子代理（subagent）继承父会话的实时工作目录，自动落在同一会话文件夹内。
 - 共用的工具、素材等非会话专属文件仍可放在工作区根目录。
 - 已存在的旧会话不会被重新分配或重命名文件夹。
+- 可用 `workspaces` 配置把插件限定在指定工作区（见下「配置」）：只有列出的
+  工作区（含其下嵌套的工作区）里的会话会得到专属文件夹，其余会话留在工作区
+  根目录、也不注入文件归放指引。
 
 Titles arrive through DSH's durable `session/title` events; the first
 non-fallback title wins — the deterministic fallback (truncated first
@@ -55,7 +58,10 @@ it also lets a cleared/compacted session (whose working-directory event was
 folded away) or an interrupted rename recover the real folder instead of
 creating a duplicate. Subagents inherit the parent's live working directory
 and land inside the same session folder. Shared, reusable assets can still
-live in the workspace root. Existing conversations are left untouched.
+live in the workspace root. Existing conversations are left untouched. The
+optional `workspaces` allowlist (see Configuration) scopes all of this to
+chosen workspaces: only sessions in a listed workspace (or nested under
+one) get a folder, a title rename, and the file-placement guidance.
 
 ## 安装 / Install
 
@@ -89,12 +95,42 @@ Override in your profile's `cordis.patch.yml` layer (survives upgrades):
     titleNaming: true         # 标题到达后把文件夹重命名为「日期-主题」
                               #  (rename folder to date-topic form)
     maxTitleLength: 64        # 主题段的码点长度上限 (code-point cap)
+    workspaces: []            # 工作区白名单 (workspace allowlist; 见下)
 ```
+
+`workspaces` 是可选的工作区白名单，填绝对路径列表（单个字符串也可以），例如：
+
+```yaml
+    workspaces:
+      - 'C:\Users\me\OneDrive\Documents\deepseek-harness\scratch'  # 该工作区及其嵌套工作区
+      - '/home/me/notes'
+```
+
+省略或 `[]` 表示不限制（所有工作区，默认行为）。非空时，只有工作区根目录
+等于列表中某项、或位于某项之下的会话才会得到专属文件夹、标题重命名与提示
+指引；其余会话保持在工作区根目录工作。比较会先标准化路径（`resolve`、去尾
+分隔符；Windows 下不区分大小写）。相对路径、空项等不可用条目会被忽略；若
+列表非空但没有任何可用绝对路径，则插件不匹配任何工作区并在启动时告警
+（fail closed，避免拼写错误静默失效为「全部生效」）。
+
+`workspaces` is an optional workspace allowlist of absolute paths (a single
+string works too), e.g. the snippet above. Omitted or `[]` means
+unrestricted — every workspace, the previous default behavior. When
+non-empty, only sessions whose workspace root equals a listed path or sits
+nested under one get a session folder, the topic-title rename, and the
+file-placement prompt guidance; other sessions stay in their workspace
+root. Paths are compared after normalization (`resolve`, trailing
+separators stripped, case-insensitive on Windows). Unusable entries
+(relative paths, blanks, non-strings) are ignored; a non-empty list with
+no usable absolute path at all matches no workspace and warns at startup
+(fail closed, so a typo cannot silently widen back to “everywhere”).
 
 ## 限制 / Limitations
 
 - 仅对「新建的顶层会话」生效；旧会话（插件 1.1 及更早创建的文件夹没有
   标记文件）不会被重命名，需要时可手动改名。
+- `workspaces` 在插件启动时读取；修改后需重启 DSH 或等 HMR 重新加载。
+  白名单收窄后，已有会话文件夹不会被删除或改名，只是不再重命名。
 - 没有 LLM 标题且从未改名的会话保持「日期-会话ID」形式。
 - 文件夹被占用（如某个终端仍在该目录内）时重命名会失败并告警，
   下一个标题事件或下次 resume 会自动恢复。
@@ -104,7 +140,10 @@ Override in your profile's `cordis.patch.yml` layer (survives upgrades):
 Only fresh top-level conversations are assigned. Folders created by plugin
 1.1 and earlier carry no marker and are never renamed (rename them manually
 if you want). Sessions without an LLM title that were never renamed keep the
-`date-session id` form. A rename blocked by a busy folder (e.g. a shell still
+`date-session id` form. `workspaces` is read at plugin startup; changing it
+needs a restart or HMR reload. Narrowing the allowlist later never deletes
+or renames existing folders — it only stops further renames. A rename
+blocked by a busy folder (e.g. a shell still
 cd'd inside) warns and retries on the next title event or resume. Session
 folders are never cleaned up automatically. Disabling the plugin leaves
 already-assigned directories in place; new conversations return to the

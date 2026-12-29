@@ -25,7 +25,10 @@
  * interrupted, instead of creating a duplicate.
  *
  * Assignment is skipped for subagent children (they inherit the parent's live
- * working directory) and sessions without an absolute workspace header cwd.
+ * working directory), sessions without an absolute workspace header cwd, and
+ * sessions whose workspace is outside the optional `config.workspaces`
+ * allowlist (absolute paths; a listed path also covers workspaces nested
+ * under it). Omitted/empty `workspaces` keeps the default: every workspace.
  * Shared tools and reusable assets stay in the workspace root.
  *
  * @module dsh-workspace-session-folders
@@ -33,7 +36,7 @@
 
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path'
 
 /** Optional host services; the row stays dormant in profiles without them. */
 export const inject = ['workingDirectory', 'systemPrompt']
@@ -79,6 +82,46 @@ function asSegment(value, fallback) {
 function asSegmentList(value, fallback) {
   if (!Array.isArray(value)) return [...fallback]
   return value.map(item => asSegment(item, '')).filter(item => item !== '')
+}
+
+/**
+ * Comparison key for one absolute workspace path: resolved, without a
+ * trailing separator, and lower-cased on Windows where paths are
+ * case-insensitive. undefined for anything that is not an absolute path.
+ */
+function workspaceKey(value) {
+  if (typeof value !== 'string' || value.trim() === '' || !isAbsolute(value)) return undefined
+  let key = resolve(value)
+  const { root } = parsePath(key)
+  while (key.length > root.length && key.endsWith(sep)) key = key.slice(0, -1)
+  return process.platform === 'win32' ? key.toLowerCase() : key
+}
+
+/**
+ * The configured workspace allowlist as comparison keys, or undefined when
+ * unrestricted (omitted, empty, or not a list at all). A non-empty list
+ * whose entries are all unusable (relative, blank, non-string) yields []:
+ * an allowlist that matches nothing — fail closed rather than silently
+ * widening back to every workspace when the user meant to restrict it.
+ * A single string is read as one entry.
+ */
+function asWorkspaceAllowlist(value) {
+  const list = typeof value === 'string' ? [value] : value
+  if (!Array.isArray(list) || list.length === 0) return undefined
+  const keys = []
+  for (const item of list) {
+    const key = workspaceKey(item)
+    if (key !== undefined && !keys.includes(key)) keys.push(key)
+  }
+  return keys
+}
+
+/** True when unrestricted, or the workspace is / sits under a listed path. */
+function isAllowedWorkspace(allowlist, workspace) {
+  if (allowlist === undefined) return true
+  const key = workspaceKey(workspace)
+  if (key === undefined) return false
+  return allowlist.some(entry => key === entry || key.startsWith(entry.endsWith(sep) ? entry : entry + sep))
 }
 
 /** Filesystem-safe folder name for a session id. */
@@ -186,10 +229,14 @@ export function apply(ctx, config) {
     promptSection: asBoolean(config?.promptSection, true),
     titleNaming: asBoolean(config?.titleNaming, true),
     maxTitleLength: asTitleLength(config?.maxTitleLength),
+    workspaces: asWorkspaceAllowlist(config?.workspaces),
   }
   if (!asBoolean(config?.enabled, true)) {
     ctx.logger?.info?.('workspace-session-folders: disabled by config')
     return
+  }
+  if (settings.workspaces !== undefined && settings.workspaces.length === 0) {
+    ctx.logger?.warn?.('workspace-session-folders: config.workspaces lists no usable absolute path; no workspace will match')
   }
 
   /**
@@ -230,6 +277,10 @@ export function apply(ctx, config) {
     if (header.origin === 'subagent') return
     const workspace = header.cwd
     if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace)) return
+    // An allowlist, when configured, scopes the plugin to the listed
+    // workspaces (and workspaces nested under them); every other session
+    // simply keeps its plain workspace root.
+    if (!isAllowedWorkspace(settings.workspaces, workspace)) return
     if (signal?.aborted) return
     // Default: directly inside the workspace; a configured rootName nests one level.
     const base = settings.rootName === '' ? workspace : resolve(workspace, settings.rootName)
@@ -289,6 +340,10 @@ export function apply(ctx, config) {
     if (title.trim() === '') return
     const agent = agents.get(session?.id)
     if (agent === undefined) return
+    // A session outside the configured allowlist never got a folder and
+    // must not be renamed either (e.g. the allowlist narrowed after the
+    // folder was created).
+    if (!isAllowedWorkspace(settings.workspaces, session.header?.cwd)) return
     const current = ctx.workingDirectory.get(session)
     // Never touch the workspace root: assignment has not landed yet (the
     // workspace carries no marker of ours), or the session never got one.
@@ -378,7 +433,14 @@ export function apply(ctx, config) {
     disposeSection = ctx.systemPrompt.section({
       name: 'workspace-session-folders',
       order: SECTION_ORDER,
-      text: sectionText(settings.subfolders),
+      // Suppressed outside the configured allowlist, so the guidance never
+      // claims a private folder where none was assigned. Sessions without
+      // a usable workspace keep the unconditional text (previous behavior).
+      text: context => {
+        const cwd = context?.session?.header?.cwd
+        if (typeof cwd === 'string' && cwd !== '' && !isAllowedWorkspace(settings.workspaces, cwd)) return ''
+        return sectionText(settings.subfolders)
+      },
     })
     // Own the section's lifetime from this context as well.
     ctx.effect(() => disposeSection, 'workspace-session-folders.section()')
