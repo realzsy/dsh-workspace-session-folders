@@ -21,6 +21,9 @@
 #                                  # paths; when non-empty, only sessions in
 #                                  # those workspaces (or nested under them)
 #                                  # get a folder. Omitted/[] = every workspace.
+#       excludeWorkspaces: []       # optional absolute workspace paths to
+#                                  # skip (matching as above); an exclusion
+#                                  # wins over the allowlist.
 #       enabled: true
 - insert:
     - id: workspace-session-folders

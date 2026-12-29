@@ -45,9 +45,9 @@ own rename of the session), the folder is renamed to match:
 - 子代理（subagent）继承父会话的实时工作目录，自动落在同一会话文件夹内。
 - 共用的工具、素材等非会话专属文件仍可放在工作区根目录。
 - 已存在的旧会话不会被重新分配或重命名文件夹。
-- 可用 `workspaces` 配置把插件限定在指定工作区（见下「配置」）：只有列出的
-  工作区（含其下嵌套的工作区）里的会话会得到专属文件夹，其余会话留在工作区
-  根目录、也不注入文件归放指引。
+- 可用 `workspaces` 配置把插件限定在指定工作区，也可用 `excludeWorkspaces`
+  排除个别工作区（见下「配置」）：白名单外、或被排除的会话留在工作区根目录、
+  也不注入文件归放指引。
 
 Titles arrive through DSH's durable `session/title` events; the first
 non-fallback title wins — the deterministic fallback (truncated first
@@ -96,6 +96,7 @@ Override in your profile's `cordis.patch.yml` layer (survives upgrades):
                               #  (rename folder to date-topic form)
     maxTitleLength: 64        # 主题段的码点长度上限 (code-point cap)
     workspaces: []            # 工作区白名单 (workspace allowlist; 见下)
+    excludeWorkspaces: []     # 工作区排除名单 (workspace exclusions; 见下)
 ```
 
 `workspaces` 是可选的工作区白名单，填绝对路径列表（单个字符串也可以），例如：
@@ -125,11 +126,24 @@ separators stripped, case-insensitive on Windows). Unusable entries
 no usable absolute path at all matches no workspace and warns at startup
 (fail closed, so a typo cannot silently widen back to “everywhere”).
 
+`excludeWorkspaces` 用相同的匹配规则列出要跳过的工作区：命中的会话不会
+得到专属文件夹、标题重命名和提示指引（排除优先于白名单）。省略或 `[]` 表示
+不排除。它适合「默认全开、只对个别工作区关闭」的用法，比如某个已有自有
+目录约定的项目工作区。非空但没有可用绝对路径的列表会告警且不排除任何
+工作区。
+
+`excludeWorkspaces` uses the same matching to list workspaces to skip: a
+matching session gets no folder, no title rename, and no prompt guidance
+(an exclusion wins over the allowlist). Omitted or `[]` excludes nothing.
+Use it for “on everywhere except these workspaces” setups, e.g. a project
+workspace that already has its own folder convention. A non-empty list
+with no usable absolute path warns and excludes nothing.
+
 ## 限制 / Limitations
 
 - 仅对「新建的顶层会话」生效；旧会话（插件 1.1 及更早创建的文件夹没有
   标记文件）不会被重命名，需要时可手动改名。
-- `workspaces` 在插件启动时读取；修改后需重启 DSH 或等 HMR 重新加载。
+- `workspaces` / `excludeWorkspaces` 在插件启动时读取；修改后需重启 DSH 或等 HMR 重新加载。
   白名单收窄后，已有会话文件夹不会被删除或改名，只是不再重命名。
 - 没有 LLM 标题且从未改名的会话保持「日期-会话ID」形式。
 - 文件夹被占用（如某个终端仍在该目录内）时重命名会失败并告警，
@@ -140,7 +154,7 @@ no usable absolute path at all matches no workspace and warns at startup
 Only fresh top-level conversations are assigned. Folders created by plugin
 1.1 and earlier carry no marker and are never renamed (rename them manually
 if you want). Sessions without an LLM title that were never renamed keep the
-`date-session id` form. `workspaces` is read at plugin startup; changing it
+`date-session id` form. `workspaces`/`excludeWorkspaces` are read at plugin startup; changing them
 needs a restart or HMR reload. Narrowing the allowlist later never deletes
 or renames existing folders — it only stops further renames. A rename
 blocked by a busy folder (e.g. a shell still

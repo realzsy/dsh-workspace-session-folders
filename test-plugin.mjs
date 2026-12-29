@@ -506,6 +506,54 @@ async function main() {
     h.cleanup()
   }
 
+  // ---- 34. excludeWorkspaces: exact exclusion, no allowlist ----
+  {
+    const h = await makeHarness({ excludeWorkspaces: [ROOT] })
+    const session = makeSession('excluded34')
+    await fireAgent(h, session, 'fresh')
+    check('34.1 excluded workspace: no set(), no folder, no warn', !h.calls.some(c => c[0] === 'set')
+      && !isDir(path.resolve(ROOT, `${DATE}-excluded34`)) && !h.calls.some(c => c[0] === 'warn'))
+    await fireTitle(h, session, '不应重命名34')
+    await sleep(80)
+    check('34.2 excluded workspace: title event also a no-op', !isDir(path.resolve(ROOT, `${DATE}-不应重命名34`))
+      && !h.calls.some(c => c[0] === 'set'))
+    const textFn = h.state.sectionDef?.text
+    check('34.3 excluded workspace: prompt section suppressed there', typeof textFn === 'function' && textFn({ session }) === '')
+    h.cleanup()
+  }
+
+  // ---- 35. excludeWorkspaces wins over the allowlist ----
+  {
+    const h = await makeHarness({ workspaces: [ROOT], excludeWorkspaces: [ROOT] })
+    const session = makeSession('excludewins35')
+    await fireAgent(h, session, 'fresh')
+    check('35.1 allowlisted but excluded: no folder assigned', !h.calls.some(c => c[0] === 'set')
+      && !isDir(path.resolve(ROOT, `${DATE}-excludewins35`)))
+    h.cleanup()
+  }
+
+  // ---- 36. excludeWorkspaces: nested workspace excluded, sibling unaffected ----
+  {
+    const excl = path.resolve(ROOT, 'excl36')
+    const subws = path.resolve(excl, 'subws36')
+    const other = path.resolve(ROOT, 'other36')
+    mkdirSync(subws, { recursive: true })
+    mkdirSync(other, { recursive: true })
+    const h = await makeHarness({ projection: subws, excludeWorkspaces: [excl] })
+    const nested = makeSession('nestedex36', { cwd: subws })
+    await fireAgent(h, nested, 'fresh')
+    check('36.1 nested under excluded path: no folder assigned', !h.calls.some(c => c[0] === 'set')
+      && !isDir(path.resolve(subws, `${DATE}-nestedex36`)))
+    h.state.projection = other
+    const sibling = makeSession('sibling36', { cwd: other })
+    await fireAgent(h, sibling, 'fresh')
+    check('36.2 workspace outside the excluded path: still assigned', h.state.perSession.get('sibling36') === path.resolve(other, `${DATE}-sibling36`))
+    h.cleanup()
+    const h2 = await makeHarness({ excludeWorkspaces: ['relative/only'] })
+    check('36.3 unusable exclude entries: startup warn', h2.calls.some(c => c[0] === 'warn' && c[1].includes('nothing will be excluded')))
+    h2.cleanup()
+  }
+
   // ---- summary ----
   console.log(`\n${pass.length} passed, ${fail.length} failed`)
   if (fail.length > 0) {

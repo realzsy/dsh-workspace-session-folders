@@ -28,7 +28,9 @@
  * working directory), sessions without an absolute workspace header cwd, and
  * sessions whose workspace is outside the optional `config.workspaces`
  * allowlist (absolute paths; a listed path also covers workspaces nested
- * under it). Omitted/empty `workspaces` keeps the default: every workspace.
+ * under it) or inside the optional `config.excludeWorkspaces` list (same
+ * matching; an exclusion wins over the allowlist). Omitted/empty lists keep
+ * the default: every workspace.
  * Shared tools and reusable assets stay in the workspace root.
  *
  * @module dsh-workspace-session-folders
@@ -116,12 +118,21 @@ function asWorkspaceAllowlist(value) {
   return keys
 }
 
-/** True when unrestricted, or the workspace is / sits under a listed path. */
-function isAllowedWorkspace(allowlist, workspace) {
-  if (allowlist === undefined) return true
+/** True when the workspace is / sits under one of the listed paths. */
+function matchesWorkspaceList(keys, workspace) {
   const key = workspaceKey(workspace)
   if (key === undefined) return false
-  return allowlist.some(entry => key === entry || key.startsWith(entry.endsWith(sep) ? entry : entry + sep))
+  return keys.some(entry => key === entry || key.startsWith(entry.endsWith(sep) ? entry : entry + sep))
+}
+
+/**
+ * True when the plugin should act on this workspace: not excluded (an
+ * exclusion wins over the allowlist), and either unrestricted or listed.
+ */
+function isAllowedWorkspace(allowlist, excludeWorkspaces, workspace) {
+  if (excludeWorkspaces !== undefined && matchesWorkspaceList(excludeWorkspaces, workspace)) return false
+  if (allowlist === undefined) return true
+  return matchesWorkspaceList(allowlist, workspace)
 }
 
 /** Filesystem-safe folder name for a session id. */
@@ -230,6 +241,7 @@ export function apply(ctx, config) {
     titleNaming: asBoolean(config?.titleNaming, true),
     maxTitleLength: asTitleLength(config?.maxTitleLength),
     workspaces: asWorkspaceAllowlist(config?.workspaces),
+    excludeWorkspaces: asWorkspaceAllowlist(config?.excludeWorkspaces),
   }
   if (!asBoolean(config?.enabled, true)) {
     ctx.logger?.info?.('workspace-session-folders: disabled by config')
@@ -237,6 +249,9 @@ export function apply(ctx, config) {
   }
   if (settings.workspaces !== undefined && settings.workspaces.length === 0) {
     ctx.logger?.warn?.('workspace-session-folders: config.workspaces lists no usable absolute path; no workspace will match')
+  }
+  if (settings.excludeWorkspaces !== undefined && settings.excludeWorkspaces.length === 0) {
+    ctx.logger?.warn?.('workspace-session-folders: config.excludeWorkspaces lists no usable absolute path; nothing will be excluded')
   }
 
   /**
@@ -279,8 +294,8 @@ export function apply(ctx, config) {
     if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace)) return
     // An allowlist, when configured, scopes the plugin to the listed
     // workspaces (and workspaces nested under them); every other session
-    // simply keeps its plain workspace root.
-    if (!isAllowedWorkspace(settings.workspaces, workspace)) return
+    // simply keeps its plain workspace root. An exclusion always wins.
+    if (!isAllowedWorkspace(settings.workspaces, settings.excludeWorkspaces, workspace)) return
     if (signal?.aborted) return
     // Default: directly inside the workspace; a configured rootName nests one level.
     const base = settings.rootName === '' ? workspace : resolve(workspace, settings.rootName)
@@ -341,9 +356,9 @@ export function apply(ctx, config) {
     const agent = agents.get(session?.id)
     if (agent === undefined) return
     // A session outside the configured allowlist never got a folder and
-    // must not be renamed either (e.g. the allowlist narrowed after the
-    // folder was created).
-    if (!isAllowedWorkspace(settings.workspaces, session.header?.cwd)) return
+    // must not be renamed either (e.g. the allowlist narrowed, or the
+    // workspace was excluded, after the folder was created).
+    if (!isAllowedWorkspace(settings.workspaces, settings.excludeWorkspaces, session.header?.cwd)) return
     const current = ctx.workingDirectory.get(session)
     // Never touch the workspace root: assignment has not landed yet (the
     // workspace carries no marker of ours), or the session never got one.
@@ -433,12 +448,12 @@ export function apply(ctx, config) {
     disposeSection = ctx.systemPrompt.section({
       name: 'workspace-session-folders',
       order: SECTION_ORDER,
-      // Suppressed outside the configured allowlist, so the guidance never
+      // Suppressed outside the allowlist / inside an exclusion, so the guidance never
       // claims a private folder where none was assigned. Sessions without
       // a usable workspace keep the unconditional text (previous behavior).
       text: context => {
         const cwd = context?.session?.header?.cwd
-        if (typeof cwd === 'string' && cwd !== '' && !isAllowedWorkspace(settings.workspaces, cwd)) return ''
+        if (typeof cwd === 'string' && cwd !== '' && !isAllowedWorkspace(settings.workspaces, settings.excludeWorkspaces, cwd)) return ''
         return sectionText(settings.subfolders)
       },
     })
