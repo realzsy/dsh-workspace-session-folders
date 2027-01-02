@@ -17,6 +17,9 @@
 #       titleNaming: true           # rename the folder to the conversation's
 #                                  # topic title (date-title form)
 #       maxTitleLength: 64          # code-point cap for the title segment
+#       workspaces: []              # optional allowlist of absolute workspace
+#                                  # roots; omitted/[] = all workspaces
+#       excludeWorkspaces: []       # optional absolute roots to skip (wins over allowlist)
 #       enabled: true
 - insert:
     - id: workspace-session-folders

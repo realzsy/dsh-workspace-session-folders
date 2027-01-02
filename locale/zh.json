@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "会话工作区文件夹",
-    "description": "每个新会话自动在工作区根目录直接创建专属文件夹 —— <工作区>/<日期>-<会话ID>/（默认含 process/ 过程文件与 output/ 最终产物子目录），并把该会话的工作目录切换过去，各会话文件互相隔离、便于管理。会话的主题标题生成后（或你手动改名后），文件夹自动改为「日期-对话主题」形式，如 2026-12-03-墨水屏阅读器定制系统/。可选 rootName 配置改为在指定子目录下嵌套。共用工具与可复用资源仍可放在工作区根目录。已存在的会话与恢复（resume）的会话不受影响。可调配置项：enabled、rootName、subfolders、readme、promptSection、titleNaming、maxTitleLength。"
+    "description": "每个新会话自动在工作区根目录直接创建专属文件夹 —— <工作区>/<日期>-<会话ID>/（默认含 process/ 过程文件与 output/ 最终产物子目录），并把该会话的工作目录切换过去，各会话文件互相隔离、便于管理。标题到达后（确定性 fallback、LLM 语义标题或手动改名）自动改为「日期-对话主题」形式，如 2026-12-03-墨水屏阅读器定制系统/：fallback 先让目录可读，语义标题到达后再升级为最终名；恢复旧会话时也会为已有标题的目录补命名。可选 rootName 配置改为在指定子目录下嵌套。共用工具与可复用资源仍可放在工作区根目录。旧会话不会被重新分配目录。可调配置项：enabled、rootName、subfolders、readme、promptSection、titleNaming、maxTitleLength、workspaces、excludeWorkspaces（可按工作区白名单/排除名单限定启用范围）。"
   }
 }

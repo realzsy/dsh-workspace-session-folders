@@ -7,7 +7,7 @@
  * recovery after clear/compact/interrupted renames, and config behavior.
  */
 
-import { mkdirSync, rmSync, statSync, writeFileSync, existsSync, readFileSync, renameSync } from 'node:fs'
+import { mkdirSync, rmSync, statSync, writeFileSync, existsSync, readFileSync, renameSync, symlinkSync } from 'node:fs'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -48,10 +48,11 @@ function makePayload(session, source = 'fresh') {
 }
 
 /** A fake Cordis context wired to per-session working-directory state. */
-async function makeHarness({ projection = ROOT, setImpl, ...config } = {}) {
+async function makeHarness({ projection = ROOT, setImpl, titleSnapshot, ...config } = {}) {
   const state = { projection, perSession: new Map() }
   const calls = []
   const listeners = {}
+  const sections = []
   const ctx = {
     logger: {
       info: (...a) => calls.push(['info', String(a[0] ?? '')]),
@@ -70,16 +71,36 @@ async function makeHarness({ projection = ROOT, setImpl, ...config } = {}) {
     },
     systemPrompt: {
       section: def => {
-        calls.push(['section', def.name, def.order, typeof def.text === 'string' && def.text.length > 0])
+        sections.push(def)
+        calls.push(['section', def.name, def.order, typeof def.text === 'function' || (typeof def.text === 'string' && def.text.length > 0)])
         return () => calls.push(['dispose-section'])
       },
+    },
+    sessionTitle: {
+      get: session => (typeof titleSnapshot === 'function' ? titleSnapshot(session) : titleSnapshot),
     },
     on: (name, fn) => { listeners[name] = fn; return () => calls.push(['dispose-listener']) },
     effect: fn => { calls.push(['effect']); fn(); return () => calls.push(['dispose-effect']) },
   }
   const mod = await import(PLUGIN)
   const cleanup = mod.apply(ctx, config)
-  return { ctx, listeners, state, calls, cleanup }
+  const section = sections[0]
+  const sectionText = session => {
+    if (section === undefined) return undefined
+    return typeof section.text === 'function' ? section.text({ session }) : section.text
+  }
+  return { ctx, listeners, state, calls, cleanup, section, sectionText }
+}
+
+/** Run an async block with a simulated process.platform, restoring it afterwards. */
+async function withPlatform(platform, fn) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { ...original, value: platform })
+  try {
+    return await fn()
+  } finally {
+    Object.defineProperty(process, 'platform', original)
+  }
 }
 
 async function fireAgent(h, session, source = 'fresh') {
@@ -218,17 +239,24 @@ async function main() {
     check('11.6 rename: info log', h1.calls.some(c => c[0] === 'info' && c[1].includes('folder renamed')))
   }
 
-  // ---- 12. fallback titles ignored; the later provider title renames ----
+  // ---- 12. fallback names provisionally; the later semantic title upgrades ----
   {
     const session = makeSession('fallback1')
     await fireAgent(h1, session, 'fresh')
     await fireTitle(h1, session, '占位回退标题', { kind: 'fallback' })
-    await sleep(80)
-    const idFolder = path.resolve(ROOT, `${DATE}-fallback1`)
-    check('12.1 fallback: no rename happened', h1.state.perSession.get('fallback1') === idFolder && !isDir(path.resolve(ROOT, `${DATE}-占位回退标题`)))
+    const provisional = path.resolve(ROOT, `${DATE}-占位回退标题`)
+    check('12.1 fallback: folder named from the fallback title already', await until(() => h1.state.perSession.get('fallback1') === provisional)
+      && !isDir(path.resolve(ROOT, `${DATE}-fallback1`)))
+    const provisionalMarker = markerOf(provisional)
+    check('12.1b fallback: marker records the provisional source', provisionalMarker?.titleName === `${DATE}-占位回退标题`
+      && provisionalMarker?.titleSource === 'fallback' && provisionalMarker?.title === '占位回退标题')
     await fireTitle(h1, session, '真正主题')
     const titled = path.resolve(ROOT, `${DATE}-真正主题`)
-    check('12.2 provider title: renames afterwards', await until(() => h1.state.perSession.get('fallback1') === titled))
+    check('12.2 provider title: upgrades the provisional name afterwards', await until(() => h1.state.perSession.get('fallback1') === titled)
+      && !isDir(provisional))
+    const finalMarker = markerOf(titled)
+    check('12.3 provider title: marker now final with semantic source', finalMarker?.titleName === `${DATE}-真正主题`
+      && finalMarker?.titleSource === 'semantic' && finalMarker?.title === '真正主题')
   }
 
   // ---- 13. user-set directory (no marker): never renamed ----
@@ -408,6 +436,372 @@ async function main() {
     check('25.1 pre-assign title: workspace root never renamed', !isDir(path.resolve(ROOT, `${DATE}-还没落位`))
       && h.calls.filter(c => c[0] === 'set').length === before)
     h.cleanup()
+  }
+
+  // ---- 26. two title events back-to-back: serialized, final semantic wins ----
+  {
+    const h = await makeHarness()
+    const session = makeSession('racecase')
+    await fireAgent(h, session, 'fresh')
+    // Both listener calls return synchronously; the per-session queue must
+    // apply the fallback first, then upgrade to the semantic title.
+    const first = fireTitle(h, session, '并发占位标题', { kind: 'fallback' })
+    const second = fireTitle(h, session, '并发最终主题')
+    await Promise.all([first, second])
+    const titled = path.resolve(ROOT, `${DATE}-并发最终主题`)
+    check('26.1 back-to-back titles: final semantic folder wins', await until(() => h.state.perSession.get('racecase') === titled)
+      && !isDir(path.resolve(ROOT, `${DATE}-并发占位标题`)))
+    check('26.2 back-to-back titles: no rename warnings', !h.calls.some(c => c[0] === 'warn'))
+    check('26.3 back-to-back titles: marker final semantic', markerOf(titled)?.titleSource === 'semantic')
+    h.cleanup()
+  }
+
+  // ---- 27. resume heals a legacy folder that its fallback title never named ----
+  {
+    const folder = path.resolve(ROOT, `${DATE}-session-healcase`)
+    mkdirSync(path.join(folder, 'process'), { recursive: true })
+    writeFileSync(path.join(folder, '.session-folder.json'), JSON.stringify({
+      sessionId: 'healcase', createdAt: 1798792799975, dateSegment: DATE,
+    }), 'utf8')
+    const snapshot = { title: '请设计一个小学生简历展示网', source: { kind: 'fallback' }, messageSeqs: [14] }
+    const h = await makeHarness({ projection: folder, titleSnapshot: snapshot })
+    const session = makeSession('healcase')
+    await fireAgent(h, session, 'resume')
+    const healed = path.resolve(ROOT, `${DATE}-请设计一个小学生简历展示网`)
+    check('27.1 resume legacy: existing unrenamed folder healed from current title', h.state.perSession.get('healcase') === healed
+      && !isDir(folder) && isDir(path.join(healed, 'process')))
+    check('27.2 resume legacy: marker provisional, ready for a later semantic upgrade', markerOf(healed)?.titleSource === 'fallback'
+      && markerOf(healed)?.titleName === `${DATE}-请设计一个小学生简历展示网`)
+    await fireTitle(h, session, '小学生简历展示网页设计')
+    const titled = path.resolve(ROOT, `${DATE}-小学生简历展示网页设计`)
+    check('27.3 resume legacy: later provider title still upgrades', await until(() => h.state.perSession.get('healcase') === titled)
+      && !isDir(healed) && markerOf(titled)?.titleSource === 'semantic')
+    h.cleanup()
+  }
+
+  // ---- 28. legacy marker without titleSource is already final ----
+  {
+    const folder = path.resolve(ROOT, `${DATE}-旧版已命名`)
+    mkdirSync(path.join(folder, 'process'), { recursive: true })
+    writeFileSync(path.join(folder, '.session-folder.json'), JSON.stringify({
+      sessionId: 'legacyfinal', createdAt: 0, dateSegment: DATE, title: '旧版已命名', titleName: `${DATE}-旧版已命名`,
+    }), 'utf8')
+    const snapshot = { title: '新标题不该移动', source: { kind: 'provider' }, messageSeqs: [1] }
+    const h = await makeHarness({ projection: folder, titleSnapshot: snapshot })
+    const session = makeSession('legacyfinal')
+    await fireAgent(h, session, 'resume')
+    await fireTitle(h, session, '新标题不该移动')
+    await sleep(60)
+    check('28.1 legacy marker: no resume heal and no title-event move', h.ctx.workingDirectory.get(session) === folder
+      && isDir(folder) && !isDir(path.resolve(ROOT, `${DATE}-新标题不该移动`)))
+    h.cleanup()
+  }
+
+  // ---- 29. fallback then same-text semantic: no pointless move, marker finalized ----
+  {
+    const h = await makeHarness()
+    const session = makeSession('samecase')
+    await fireAgent(h, session, 'fresh')
+    await fireTitle(h, session, '同一个标题', { kind: 'fallback' })
+    const folder = path.resolve(ROOT, `${DATE}-同一个标题`)
+    check('29.1 same title: fallback provisional folder', await until(() => h.state.perSession.get('samecase') === folder))
+    const setsBefore = h.calls.filter(c => c[0] === 'set').length
+    await fireTitle(h, session, '同一个标题')
+    await sleep(60)
+    check('29.2 same title: semantic finalizes marker without another set()',
+      markerOf(folder)?.titleSource === 'semantic' && h.calls.filter(c => c[0] === 'set').length === setsBefore)
+    h.cleanup()
+  }
+
+  // ---- 30. startup with a stale projection: marker recovery works for every source ----
+  {
+    const idFolder = path.resolve(ROOT, `${DATE}-session-startupheal`)
+    mkdirSync(path.join(idFolder, 'process'), { recursive: true })
+    writeFileSync(path.join(idFolder, 'process', 'work.txt'), 'kept', 'utf8')
+    writeFileSync(path.join(idFolder, '.session-folder.json'), JSON.stringify({
+      sessionId: 'startupheal', createdAt: 0, dateSegment: DATE,
+    }), 'utf8')
+    const snapshot = { title: '重启后的旧会话', source: { kind: 'fallback' }, messageSeqs: [1] }
+    const h = await makeHarness({ projection: idFolder, titleSnapshot: snapshot })
+    const session = makeSession('startupheal')
+    // External move simulates a folder renamed while the durable projection was stale.
+    renameSync(idFolder, path.resolve(ROOT, `${DATE}-外部改名`))
+    await fireAgent(h, session, 'startup')
+    const titled = path.resolve(ROOT, `${DATE}-重启后的旧会话`)
+    check('30.1 startup stale: marker folder recovered and healed from snapshot', h.state.perSession.get('startupheal') === titled
+      && isDir(titled) && readFileSync(path.join(titled, 'process', 'work.txt'), 'utf8') === 'kept')
+    check('30.2 startup stale: no duplicate id folder created', !isDir(idFolder))
+    check('30.3 startup stale: recovery log emitted', h.calls.some(c => c[0] === 'info' && c[1].includes('(recovered)')))
+    h.cleanup()
+  }
+
+  // ---- 31. workspaces allowlist: exact + nested match, sibling prefix miss ----
+  {
+    const scope = path.resolve(ROOT, 'scope')
+    const a = path.join(scope, 'a')
+    const ab = path.join(scope, 'ab')
+    const nested = path.join(a, 'nested')
+    mkdirSync(nested, { recursive: true })
+    mkdirSync(ab, { recursive: true })
+    const h = await makeHarness({ projection: a, workspaces: [a] })
+    const exact = makeSession('scopeexact', { cwd: a })
+    await fireAgent(h, exact, 'fresh')
+    const exactFolder = path.join(a, `${DATE}-scopeexact`)
+    check('31.1 allowlist: exact workspace assigned', h.state.perSession.get('scopeexact') === exactFolder && isDir(exactFolder))
+    check('31.2 allowlist: matched session gets prompt guidance', h.sectionText(exact).includes('private working subfolder') && h.sectionText(exact).includes('"process"'))
+    const nestedSession = makeSession('scopenested', { cwd: nested })
+    h.state.perSession.set('scopenested', nested)
+    await fireAgent(h, nestedSession, 'fresh')
+    const nestedFolder = path.join(nested, `${DATE}-scopenested`)
+    check('31.3 allowlist: nested workspace matches', h.state.perSession.get('scopenested') === nestedFolder && isDir(nestedFolder))
+    const sibling = makeSession('scopeprefix', { cwd: ab })
+    h.state.perSession.set('scopeprefix', ab)
+    await fireAgent(h, sibling, 'fresh')
+    check('31.4 allowlist: path-segment boundary (a does not match ab)',
+      !h.calls.some(c => c[0] === 'set' && c[1].includes('scopeprefix')) && !isDir(path.join(ab, `${DATE}-scopeprefix`)))
+    check('31.5 allowlist: out-of-scope session prompt section is empty', h.sectionText(sibling) === '')
+    const noWs = makeSession('scopenocwd', { cwd: undefined })
+    check('31.6 allowlist: session without usable workspace gets no prompt guidance', h.sectionText(noWs) === '')
+    h.cleanup()
+  }
+
+  // ---- 32. string form + empty list backward compatibility ----
+  {
+    const scope = path.resolve(ROOT, 'scope-string')
+    mkdirSync(scope, { recursive: true })
+    const h = await makeHarness({ projection: scope, workspaces: scope })
+    const session = makeSession('scopestring', { cwd: scope })
+    await fireAgent(h, session, 'fresh')
+    const folder = path.join(scope, `${DATE}-scopestring`)
+    check('32.1 allowlist string: accepted as one-entry list', h.state.perSession.get('scopestring') === folder && isDir(folder))
+    check('32.2 allowlist string: no config warning', !h.calls.some(c => c[0] === 'warn'))
+    h.cleanup()
+    const hEmpty = await makeHarness({ projection: scope, workspaces: [], excludeWorkspaces: [] })
+    const s2 = makeSession('scopeempty', { cwd: scope })
+    await fireAgent(hEmpty, s2, 'fresh')
+    check('32.3 empty lists: unrestricted like previous behavior',
+      hEmpty.state.perSession.get('scopeempty') === path.join(scope, `${DATE}-scopeempty`) && !hEmpty.calls.some(c => c[0] === 'warn'))
+    hEmpty.cleanup()
+  }
+
+  // ---- 33. excludeWorkspaces: exact + nested skipped, sibling prefix kept ----
+  {
+    const scope = path.resolve(ROOT, 'scope-exclude')
+    const a = path.join(scope, 'a')
+    const ab = path.join(scope, 'ab')
+    const nested = path.join(a, 'nested')
+    mkdirSync(nested, { recursive: true })
+    mkdirSync(ab, { recursive: true })
+    const h = await makeHarness({ projection: a, excludeWorkspaces: [a] })
+    const exact = makeSession('exactexclude', { cwd: a })
+    await fireAgent(h, exact, 'fresh')
+    check('33.1 exclude: exact workspace skipped', !h.calls.some(c => c[0] === 'set') && !isDir(path.join(a, `${DATE}-exactexclude`)))
+    check('33.2 exclude: prompt section empty for skipped workspace', h.sectionText(exact) === '')
+    const nestedSession = makeSession('nestedexclude', { cwd: nested })
+    h.state.perSession.set('nestedexclude', nested)
+    await fireAgent(h, nestedSession, 'fresh')
+    check('33.3 exclude: nested workspace skipped', !h.calls.some(c => c[0] === 'set') && !isDir(path.join(nested, `${DATE}-nestedexclude`)))
+    const sibling = makeSession('siblingexclude', { cwd: ab })
+    h.state.perSession.set('siblingexclude', ab)
+    await fireAgent(h, sibling, 'fresh')
+    const siblingFolder = path.join(ab, `${DATE}-siblingexclude`)
+    check('33.4 exclude: sibling prefix workspace still assigned', h.state.perSession.get('siblingexclude') === siblingFolder && isDir(siblingFolder))
+    check('33.5 exclude: allowed sibling keeps prompt section', h.sectionText(sibling).includes('private working subfolder'))
+    h.cleanup()
+  }
+
+  // ---- 34. exclusion wins over allowlist ----
+  {
+    const scope = path.resolve(ROOT, 'scope-precedence')
+    const a = path.join(scope, 'a')
+    const ab = path.join(scope, 'ab')
+    const nested = path.join(a, 'nested')
+    mkdirSync(nested, { recursive: true })
+    mkdirSync(ab, { recursive: true })
+    const h = await makeHarness({ projection: a, workspaces: [scope], excludeWorkspaces: [a] })
+    const exact = makeSession('precedencea', { cwd: a })
+    await fireAgent(h, exact, 'fresh')
+    check('34.1 precedence: exact allowlisted-but-excluded workspace skipped', !h.calls.some(c => c[0] === 'set') && !isDir(path.join(a, `${DATE}-precedencea`)))
+    const nestedSession = makeSession('precedencenested', { cwd: nested })
+    h.state.perSession.set('precedencenested', nested)
+    await fireAgent(h, nestedSession, 'fresh')
+    check('34.2 precedence: nested-under-excluded skipped', !h.calls.some(c => c[0] === 'set') && !isDir(path.join(nested, `${DATE}-precedencenested`)))
+    const sibling = makeSession('precedenceab', { cwd: ab })
+    h.state.perSession.set('precedenceab', ab)
+    await fireAgent(h, sibling, 'fresh')
+    const siblingFolder = path.join(ab, `${DATE}-precedenceab`)
+    check('34.3 precedence: non-excluded sibling still allowed', h.state.perSession.get('precedenceab') === siblingFolder && isDir(siblingFolder) && h.sectionText(sibling).includes('private working subfolder'))
+    h.cleanup()
+  }
+
+  // ---- 35. titles and resumes honor the allowlist; narrowing never renames old folders ----
+  {
+    const scope = path.resolve(ROOT, 'scope-title')
+    const a = path.join(scope, 'a')
+    mkdirSync(a, { recursive: true })
+    const hAllowed = await makeHarness({ projection: a, workspaces: [a] })
+    const session = makeSession('scopetitle', { cwd: a })
+    await fireAgent(hAllowed, session, 'fresh')
+    await fireTitle(hAllowed, session, '白名单内主题')
+    const renamed = path.join(a, `${DATE}-白名单内主题`)
+    check('35.1 allowlist: title still renames matched session', await until(() => hAllowed.state.perSession.get('scopetitle') === renamed) && isDir(renamed))
+    hAllowed.cleanup()
+    const other = path.join(scope, 'other')
+    const hNarrow = await makeHarness({
+      projection: renamed,
+      workspaces: [other],
+      titleSnapshot: { title: '不应移动', source: { kind: 'provider' }, messageSeqs: [1] },
+    })
+    const resume = makeSession('scopetitle', { cwd: a })
+    await fireAgent(hNarrow, resume, 'resume')
+    await fireTitle(hNarrow, resume, '不应移动')
+    await sleep(60)
+    check('35.2 narrowed allowlist: existing folder not touched on resume/title',
+      hNarrow.state.projection === renamed && isDir(renamed) && !isDir(path.join(a, `${DATE}-不应移动`)))
+    check('35.3 narrowed allowlist: no set() and prompt suppressed',
+      !hNarrow.calls.some(c => c[0] === 'set') && hNarrow.sectionText(resume) === '')
+    hNarrow.cleanup()
+  }
+
+  // ---- 36. invalid allowlist entries warn and fail closed; partial lists stay usable ----
+  {
+    const scope = path.resolve(ROOT, 'scope-invalid')
+    const a = path.join(scope, 'a')
+    mkdirSync(a, { recursive: true })
+    const hBad = await makeHarness({ projection: a, workspaces: ['relative/path', '', 42, null] })
+    const s = makeSession('badentries', { cwd: a })
+    await fireAgent(hBad, s, 'fresh')
+    const badWarns = hBad.calls.filter(c => c[0] === 'warn').map(c => c[1])
+    check('36.1 invalid allowlist entries: fail closed',
+      !hBad.calls.some(c => c[0] === 'set') && !isDir(path.join(a, `${DATE}-badentries`)))
+    check('36.2 invalid allowlist entries: warning explains no usable path',
+      badWarns.some(w => w.includes('config.workspaces has no usable absolute path') && w.includes('no workspace will receive a session folder')))
+    check('36.3 invalid allowlist entries: prompt suppressed', hBad.sectionText(s) === '')
+    hBad.cleanup()
+    const hPartial = await makeHarness({ projection: a, workspaces: [a, 'relative', ''] })
+    const sp = makeSession('partialentries', { cwd: a })
+    await fireAgent(hPartial, sp, 'fresh')
+    const partialFolder = path.join(a, `${DATE}-partialentries`)
+    check('36.4 partial invalid entries: usable entry still applies',
+      hPartial.state.perSession.get('partialentries') === partialFolder && isDir(partialFolder))
+    check('36.5 partial invalid entries: warning counts ignored entries',
+      hPartial.calls.some(c => c[0] === 'warn' && c[1].includes('config.workspaces ignored 2 unusable entries')))
+    hPartial.cleanup()
+  }
+
+  // ---- 37. wrong config value types warn instead of failing silently ----
+  {
+    const scope = path.resolve(ROOT, 'scope-types')
+    const a = path.join(scope, 'a')
+    mkdirSync(a, { recursive: true })
+    const hAllow = await makeHarness({ projection: a, workspaces: { path: a } })
+    const s = makeSession('wrongallowtype', { cwd: a })
+    await fireAgent(hAllow, s, 'fresh')
+    check('37.1 wrong workspaces type: warns and stays unrestricted',
+      hAllow.state.perSession.get('wrongallowtype') === path.join(a, `${DATE}-wrongallowtype`)
+      && hAllow.calls.some(c => c[0] === 'warn'
+        && c[1].includes('config.workspaces must be a string or an array of absolute paths')
+        && c[1].includes('no allowlist applied; all workspaces stay eligible')))
+    hAllow.cleanup()
+    const hExclude = await makeHarness({ projection: a, excludeWorkspaces: true })
+    const s2 = makeSession('wrongexcludetype', { cwd: a })
+    await fireAgent(hExclude, s2, 'fresh')
+    check('37.2 wrong excludeWorkspaces type: warns and excludes nothing',
+      hExclude.state.perSession.get('wrongexcludetype') === path.join(a, `${DATE}-wrongexcludetype`)
+      && hExclude.calls.some(c => c[0] === 'warn'
+        && c[1].includes('config.excludeWorkspaces must be a string or an array of absolute paths')
+        && c[1].includes('nothing excluded')))
+    hExclude.cleanup()
+  }
+
+  // ---- 38. exclusion config warnings: all-invalid excludes nothing, partial still excludes ----
+  {
+    const scope = path.resolve(ROOT, 'scope-badexclude')
+    const a = path.join(scope, 'a')
+    mkdirSync(a, { recursive: true })
+    const hBad = await makeHarness({ projection: a, excludeWorkspaces: ['relative', ''] })
+    const s = makeSession('badxentries', { cwd: a })
+    await fireAgent(hBad, s, 'fresh')
+    const badFolder = path.join(a, `${DATE}-badxentries`)
+    check('38.1 invalid exclusion entries: warn and exclude nothing',
+      hBad.state.perSession.get('badxentries') === badFolder && isDir(badFolder) && hBad.sectionText(s).includes('private working subfolder')
+      && hBad.calls.some(c => c[0] === 'warn'
+        && c[1].includes('config.excludeWorkspaces has no usable absolute path')
+        && c[1].includes('nothing will be excluded')))
+    hBad.cleanup()
+    const hPartial = await makeHarness({ projection: a, excludeWorkspaces: [a, 'relative', 7] })
+    const sp = makeSession('partialxentries', { cwd: a })
+    await fireAgent(hPartial, sp, 'fresh')
+    check('38.2 partial invalid exclusion entries: valid exclusion applies and warning counts ignored entries',
+      !hPartial.calls.some(c => c[0] === 'set')
+      && !isDir(path.join(a, `${DATE}-partialxentries`))
+      && hPartial.sectionText(sp) === ''
+      && hPartial.calls.some(c => c[0] === 'warn' && c[1].includes('config.excludeWorkspaces ignored 2 unusable entries')))
+    hPartial.cleanup()
+  }
+
+  // ---- 39. platform casing: macOS folds case, Linux keeps it significant ----
+  {
+    const macRoot = path.resolve(ROOT, 'platform-mac-case')
+    const macUpper = `${macRoot.toUpperCase()}${path.sep}`
+    await withPlatform('darwin', async () => {
+      const h = await makeHarness({ projection: macRoot, workspaces: [macUpper] })
+      const session = makeSession('maccase', { cwd: macRoot })
+      await fireAgent(h, session, 'fresh')
+      const folder = path.resolve(macRoot, `${DATE}-maccase`)
+      check('39.1 macOS: case-insensitive allowlist match', h.state.perSession.get('maccase') === folder && isDir(folder))
+      h.cleanup()
+    })
+    rmSync(macRoot, { recursive: true, force: true })
+    const linuxRoot = path.resolve(ROOT, 'platform-linux-case')
+    const linuxUpper = `${linuxRoot.toUpperCase()}${path.sep}`
+    await withPlatform('linux', async () => {
+      const h = await makeHarness({ projection: linuxRoot, workspaces: [linuxUpper] })
+      const session = makeSession('linuxcase', { cwd: linuxRoot })
+      await fireAgent(h, session, 'fresh')
+      check('39.2 Linux: case-sensitive allowlist rejects different case',
+        !h.calls.some(c => c[0] === 'set') && !isDir(path.resolve(linuxRoot, `${DATE}-linuxcase`)))
+      h.cleanup()
+    })
+    rmSync(linuxRoot, { recursive: true, force: true })
+  }
+
+  // ---- 40. symlink/junction workspace matches its configured target in both directions ----
+  {
+    const linkBase = path.resolve(ROOT, 'scope-links')
+    const realWs = path.join(linkBase, 'real')
+    const realNested = path.join(realWs, 'nested')
+    const linkWs = path.join(linkBase, 'link')
+    mkdirSync(realNested, { recursive: true })
+    let linkError
+    try {
+      symlinkSync(realWs, linkWs, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      linkError = error
+    }
+    check('40.1 symlink/junction fixture created', linkError === undefined)
+    if (linkError === undefined) {
+      const hByLink = await makeHarness({ projection: realNested, workspaces: [linkWs] })
+      const sReal = makeSession('symreal', { cwd: realNested })
+      await fireAgent(hByLink, sReal, 'fresh')
+      const folderReal = path.join(realNested, `${DATE}-symreal`)
+      check('40.2 symlink allowlist: real nested workspace matches',
+        hByLink.state.perSession.get('symreal') === folderReal && isDir(folderReal)
+        && hByLink.sectionText(sReal).includes('private working subfolder'))
+      await fireTitle(hByLink, sReal, '符号链接主题')
+      const renamedReal = path.join(realNested, `${DATE}-符号链接主题`)
+      check('40.3 symlink allowlist: title rename works in matched workspace',
+        await until(() => hByLink.state.perSession.get('symreal') === renamedReal) && isDir(renamedReal))
+      hByLink.cleanup()
+      const hByReal = await makeHarness({ projection: linkWs, workspaces: [realWs] })
+      const sLink = makeSession('symlink', { cwd: linkWs })
+      await fireAgent(hByReal, sLink, 'fresh')
+      const folderLink = path.resolve(linkWs, `${DATE}-symlink`)
+      check('40.4 real allowlist: linked workspace matches',
+        hByReal.state.perSession.get('symlink') === folderLink && isDir(folderLink)
+        && hByReal.sectionText(sLink).includes('private working subfolder'))
+      hByReal.cleanup()
+    }
   }
 
   // ---- summary ----

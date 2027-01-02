@@ -9,34 +9,40 @@
  *     process/   process files and intermediate artifacts (default)
  *     output/    final deliverables (default)
  *
- * When the session's topic title lands (the LLM-generated title, or a user
- * rename), the folder is renamed to match the conversation:
+ * When the session's title lands, the folder is renamed to match the
+ * conversation:
  *
  *   <workspace>/<YYYY-MM-DD>-<topic title>/
  *     e.g.  2026-12-03-墨水屏阅读器定制系统/
  *
- * Titles arrive as durable `session/title` events; the deterministic fallback
- * (first words of the first prompt) is skipped so the semantic title that
- * usually lands moments later gets the folder. Each session renames at most
- * once — later title changes never move an in-use path. Folders carry a
- * `.session-folder.json` marker recording their owning session; the marker
- * also lets a resumed, cleared, or compacted session recover its real folder
- * when the durable working-directory event was folded away or a rename was
- * interrupted, instead of creating a duplicate.
+ * Titles arrive as durable `session/title` events. A deterministic fallback
+ * (first words of the first prompt) names the folder provisionally, so the
+ * folder is already meaningful even when the asynchronous semantic-title
+ * request fails; when the semantic title (LLM or user rename) lands later,
+ * the folder is renamed once more to the final topic. After a semantic title
+ * has named the folder, later title changes never move an in-use path.
+ * Folders carry a `.session-folder.json` marker recording their owning
+ * session; the marker also lets a resumed, cleared, or compacted session
+ * recover its real folder when the durable working-directory event was folded
+ * away or a rename was interrupted, instead of creating a duplicate. On
+ * resume, a legacy unrenamed folder whose session already has a title is
+ * healed the same way.
  *
  * Assignment is skipped for subagent children (they inherit the parent's live
- * working directory) and sessions without an absolute workspace header cwd.
- * Shared tools and reusable assets stay in the workspace root.
+ * working directory), sessions without an absolute workspace header cwd, and
+ * (when configured) sessions whose workspace is outside the allowlist or
+ * inside an exclusion list. Shared tools and reusable assets stay in the
+ * workspace root.
  *
  * @module dsh-workspace-session-folders
  */
 
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
 
 /** Optional host services; the row stays dormant in profiles without them. */
-export const inject = ['workingDirectory', 'systemPrompt']
+export const inject = ['workingDirectory', 'systemPrompt', 'sessionTitle']
 
 /** '' (default) places session folders directly in the workspace; a name nests them one level. */
 const DEFAULT_ROOT_NAME = ''
@@ -111,6 +117,82 @@ function errorText(error) {
   return String(error)
 }
 
+/** Windows and macOS's default filesystems compare paths case-insensitively. */
+function isCaseInsensitivePlatform(platform = process.platform) {
+  return platform === 'win32' || platform === 'darwin'
+}
+
+/**
+ * Normalized absolute path key for workspace scoping. Relative, blank, and
+ * NUL-containing values are unusable. Trailing separators are stripped except
+ * on a filesystem root; comparison is case-insensitive on Windows and macOS.
+ */
+function workspaceKey(value, platform = process.platform) {
+  if (typeof value !== 'string' || value.trim() === '' || value.includes('\0') || !isAbsolute(value)) return undefined
+  let key = resolve(value)
+  const { root } = parse(key)
+  while (key.length > root.length && key.endsWith(sep)) key = key.slice(0, -1)
+  return isCaseInsensitivePlatform(platform) ? key.toLowerCase() : key
+}
+
+/**
+ * Comparison keys for a path: the lexical path plus, when the path already
+ * exists, its canonical real path. The latter lets symlinked/junctioned
+ * workspace paths match their configured target (and vice versa).
+ */
+function workspaceKeys(value, platform = process.platform) {
+  const lexical = workspaceKey(value, platform)
+  if (lexical === undefined) return []
+  const keys = [lexical]
+  try {
+    const real = workspaceKey(realpathSync.native(value), platform)
+    if (real !== undefined && !keys.includes(real)) keys.push(real)
+  } catch {
+    // Missing or inaccessible paths fall back to lexical matching.
+  }
+  return keys
+}
+
+/**
+ * Parse an allowlist/exclusion config value. `keys === undefined` means
+ * unrestricted (omitted, null, or []), while an empty array means a non-empty
+ * config had no usable entries and must fail closed (no match).
+ */
+function parseWorkspaceConfig(value) {
+  if (value === undefined || value === null) {
+    return { keys: undefined, invalidRootType: false, invalidEntries: 0 }
+  }
+  const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : undefined
+  if (list === undefined) {
+    return { keys: undefined, invalidRootType: true, invalidEntries: 0 }
+  }
+  if (list.length === 0) {
+    return { keys: undefined, invalidRootType: false, invalidEntries: 0 }
+  }
+  const keys = []
+  let invalidEntries = 0
+  for (const entry of list) {
+    const entryKeys = workspaceKeys(entry)
+    if (entryKeys.length === 0) {
+      invalidEntries += 1
+      continue
+    }
+    for (const key of entryKeys) {
+      if (!keys.includes(key)) keys.push(key)
+    }
+  }
+  return { keys, invalidRootType: false, invalidEntries }
+}
+
+/** True when a session workspace equals or descends from one configured key. */
+function matchesWorkspaceList(workspace, keys) {
+  if (keys.length === 0) return false
+  const candidates = workspaceKeys(workspace)
+  return candidates.some(candidate => keys.some(key => (
+    candidate === key || candidate.startsWith(key.endsWith(sep) ? key : `${key}${sep}`)
+  )))
+}
+
 /** True when the path exists (file or directory). */
 async function pathExists(path) {
   try {
@@ -179,6 +261,8 @@ async function writeReadmeIfAbsent(filePath, header, subfolders) {
 }
 
 export function apply(ctx, config) {
+  const workspaceScope = parseWorkspaceConfig(config?.workspaces)
+  const excludeScope = parseWorkspaceConfig(config?.excludeWorkspaces)
   const settings = {
     rootName: asSegment(config?.rootName, DEFAULT_ROOT_NAME),
     subfolders: asSegmentList(config?.subfolders, DEFAULT_SUBFOLDERS),
@@ -186,10 +270,38 @@ export function apply(ctx, config) {
     promptSection: asBoolean(config?.promptSection, true),
     titleNaming: asBoolean(config?.titleNaming, true),
     maxTitleLength: asTitleLength(config?.maxTitleLength),
+    workspaces: workspaceScope.keys,
+    excludeWorkspaces: excludeScope.keys,
   }
   if (!asBoolean(config?.enabled, true)) {
     ctx.logger?.info?.('workspace-session-folders: disabled by config')
     return
+  }
+
+  const warnWorkspaceConfig = (name, parsed) => {
+    const prefix = `workspace-session-folders: config.${name}`
+    if (parsed.invalidRootType) {
+      const effect = name === 'workspaces' ? 'no allowlist applied; all workspaces stay eligible' : 'nothing excluded'
+      ctx.logger?.warn?.(`${prefix} must be a string or an array of absolute paths; ignoring it (${effect})`)
+      return
+    }
+    if (parsed.keys === undefined) return
+    if (parsed.keys.length === 0) {
+      const effect = name === 'workspaces' ? 'no workspace will receive a session folder' : 'nothing will be excluded'
+      ctx.logger?.warn?.(`${prefix} has no usable absolute path; ${effect}`)
+    } else if (parsed.invalidEntries > 0) {
+      const entry = parsed.invalidEntries === 1 ? 'entry' : 'entries'
+      ctx.logger?.warn?.(`${prefix} ignored ${parsed.invalidEntries} unusable ${entry} (expected absolute paths)`)
+    }
+  }
+  warnWorkspaceConfig('workspaces', workspaceScope)
+  warnWorkspaceConfig('excludeWorkspaces', excludeScope)
+
+  /** Allowlist must match; an exclusion always wins over it. */
+  const isAllowedWorkspace = workspace => {
+    if (settings.workspaces !== undefined && !matchesWorkspaceList(workspace, settings.workspaces)) return false
+    if (settings.excludeWorkspaces !== undefined && matchesWorkspaceList(workspace, settings.excludeWorkspaces)) return false
+    return true
   }
 
   /**
@@ -198,6 +310,13 @@ export function apply(ctx, config) {
    * Only used by the title-naming flow; cleared on session/disposed.
    */
   const agents = new Map()
+
+  /**
+   * Serialize title application per session. DSH emits the fallback title and
+   * may emit the semantic title moments later; without a queue both handlers
+   * could read the same pre-rename marker and race two renames.
+   */
+  const titleTasks = new Map()
 
   /**
    * Locate this session's existing folder by its marker under the base. Only
@@ -230,6 +349,7 @@ export function apply(ctx, config) {
     if (header.origin === 'subagent') return
     const workspace = header.cwd
     if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace)) return
+    if (!isAllowedWorkspace(workspace)) return
     if (signal?.aborted) return
     // Default: directly inside the workspace; a configured rootName nests one level.
     const base = settings.rootName === '' ? workspace : resolve(workspace, settings.rootName)
@@ -243,19 +363,18 @@ export function apply(ctx, config) {
     if (typeof current === 'string' && current !== workspace && existsSync(current)) return
 
     // The projection is the untouched workspace or a stale/missing path: a
-    // clear/compact folded our change away, or a rename was interrupted.
-    // Recover the session's real folder from its marker instead of creating a
+    // clear/compact folded our change away, a rename was interrupted or done
+    // outside the plugin, or the app restarted on a stale snapshot. Recover
+    // the session's real folder from its marker instead of creating a
     // duplicate — brand-new sessions cannot have a marker yet.
-    if (source === 'resume' || source === 'clear' || source === 'compact') {
-      const recovered = await findMarkerFolder(base, session.id, created)
-      if (recovered !== undefined) {
-        for (const subfolder of settings.subfolders) {
-          await mkdir(join(recovered, subfolder), { recursive: true })
-        }
-        await ctx.workingDirectory.set(agent, recovered, signal)
-        ctx.logger?.info?.(`workspace-session-folders: session "${session.id}" -> ${recovered} (recovered)`)
-        return
+    const recovered = await findMarkerFolder(base, session.id, created)
+    if (recovered !== undefined) {
+      for (const subfolder of settings.subfolders) {
+        await mkdir(join(recovered, subfolder), { recursive: true })
       }
+      await ctx.workingDirectory.set(agent, recovered, signal)
+      ctx.logger?.info?.(`workspace-session-folders: session "${session.id}" -> ${recovered} (recovered)`)
+      return
     }
 
     const sessionFolderName = `${created}-${sessionSegment(session.id)}`
@@ -277,16 +396,18 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Rename one session's folder to its topic title. The marker proves folder
-   * ownership (a user-set directory is never touched), and `titleName` in the
-   * marker makes the rename once-only: later titles never move an in-use path.
+   * Rename one session's folder to its title. The marker proves folder
+   * ownership (a user-set directory is never touched). `titleName` plus
+   * `titleSource` in the marker make the final rename once-only: a fallback
+   * name is provisional and may be upgraded once by a semantic title, while a
+   * semantic name (or a legacy marker without `titleSource`) never moves again.
    */
   const applyTitle = async (session, data) => {
-    // The deterministic fallback (first words of the first prompt) is skipped
-    // so the semantic title that usually lands moments later gets the folder.
-    if (data?.source?.kind === 'fallback') return
     const title = typeof data?.title === 'string' ? data.title : ''
     if (title.trim() === '') return
+    const workspace = session?.header?.cwd
+    if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace) || !isAllowedWorkspace(workspace)) return
+    const titleSource = data?.source?.kind === 'fallback' ? 'fallback' : 'semantic'
     const agent = agents.get(session?.id)
     if (agent === undefined) return
     const current = ctx.workingDirectory.get(session)
@@ -295,7 +416,10 @@ export function apply(ctx, config) {
     if (typeof current !== 'string' || current === '' || current === session.header?.cwd) return
     const marker = await readMarker(current)
     if (marker === undefined || marker.sessionId !== session.id) return
-    if (marker.titleName !== undefined) return
+    if (marker.titleName !== undefined) {
+      // Final names stay put; only a provisional fallback name may be upgraded.
+      if (!(titleSource === 'semantic' && marker.titleSource === 'fallback')) return
+    }
 
     const created = typeof marker.dateSegment === 'string' && marker.dateSegment !== ''
       ? marker.dateSegment
@@ -334,12 +458,31 @@ export function apply(ctx, config) {
         await mkdir(join(target, subfolder), { recursive: true })
       }
     }
-    await writeMarker(target, { ...marker, title, titleName: basename(target), renamedAt: Date.now() })
+    await writeMarker(target, { ...marker, title, titleName: basename(target), titleSource, renamedAt: Date.now() })
     if (target !== current) {
       // Re-point the durable working directory at the renamed folder.
       await ctx.workingDirectory.set(agent, target)
       ctx.logger?.info?.(`workspace-session-folders: session "${session.id}" folder renamed -> ${target}`)
     }
+  }
+
+  /** Queue one title event behind earlier title work for the same session. */
+  const enqueueTitle = (session, data) => {
+    const id = session?.id
+    if (typeof id !== 'string' || id === '') return
+    const run = async () => {
+      try {
+        await applyTitle(session, data)
+      } catch (error) {
+        ctx.logger?.warn?.(`workspace-session-folders: session folder rename failed: ${errorText(error)}`)
+      }
+    }
+    const previous = titleTasks.get(id) ?? Promise.resolve()
+    const next = previous.then(run, run)
+    titleTasks.set(id, next)
+    void next.finally(() => {
+      if (titleTasks.get(id) === next) titleTasks.delete(id)
+    })
   }
 
   const disposeListener = ctx.on('agent/created', async payload => {
@@ -351,6 +494,16 @@ export function apply(ctx, config) {
     }
     try {
       await assign(agent, payload?.source, payload?.signal)
+      // Heal a folder whose session already has a title but was never renamed
+      // (e.g. an older plugin version skipped its fallback title, or a shell
+      // blocked the rename when the title landed). Fresh sessions have no
+      // title yet, so this is a no-op there.
+      if (settings.titleNaming) {
+        const snapshot = ctx.sessionTitle?.get?.(agent?.session)
+        if (typeof snapshot?.title === 'string' && snapshot.title.trim() !== '') {
+          await applyTitle(agent.session, snapshot)
+        }
+      }
     } catch (error) {
       // 'agent/created' is a serial broadcast: a rejection would fail agent
       // creation and skip later listeners, so this handler never throws.
@@ -364,9 +517,7 @@ export function apply(ctx, config) {
     // 'session/event' is a fire-and-forget emit: the handler stays contained.
     disposeTitleListener = ctx.on('session/event', (session, event) => {
       if (event?.type !== 'session/title') return
-      void applyTitle(session, event.data).catch(error => {
-        ctx.logger?.warn?.(`workspace-session-folders: session folder rename failed: ${errorText(error)}`)
-      })
+      enqueueTitle(session, event.data)
     })
     disposeDisposedListener = ctx.on('session/disposed', session => {
       agents.delete(session?.id)
@@ -378,7 +529,14 @@ export function apply(ctx, config) {
     disposeSection = ctx.systemPrompt.section({
       name: 'workspace-session-folders',
       order: SECTION_ORDER,
-      text: sectionText(settings.subfolders),
+      text: context => {
+        const session = context?.session
+        if (session !== undefined) {
+          const workspace = session?.header?.cwd
+          if (typeof workspace !== 'string' || workspace === '' || !isAbsolute(workspace) || !isAllowedWorkspace(workspace)) return ''
+        }
+        return sectionText(settings.subfolders)
+      },
     })
     // Own the section's lifetime from this context as well.
     ctx.effect(() => disposeSection, 'workspace-session-folders.section()')
@@ -390,5 +548,6 @@ export function apply(ctx, config) {
     disposeDisposedListener?.()
     disposeSection?.()
     agents.clear()
+    titleTasks.clear()
   }
 }
